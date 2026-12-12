@@ -1,4 +1,4 @@
-﻿# Secrets et configuration locale
+# Secrets et configuration locale
 .env
 .env.*
 !.env.example
