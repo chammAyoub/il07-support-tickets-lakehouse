@@ -9,7 +9,15 @@ from typing import Dict
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import DoubleType, StringType, StructField, StructType, TimestampType
+from pyspark.sql.types import (
+    BinaryType,
+    DoubleType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
+from pyspark.sql.window import Window
 
 from lakehouse.spark_hudi_session import get_lakehouse_paths
 
@@ -166,6 +174,10 @@ def write_bronze_raw(
     if df.rdd.isEmpty():
         return 0
 
+    for field in df.schema.fields:
+        if isinstance(field.dataType, BinaryType):
+            df = df.withColumn(field.name, F.col(field.name).cast(StringType()))
+
     paths = get_lakehouse_paths()
     default_key = "bronze_updates" if source == "updates" else "bronze_tickets"
     target_path = path or paths[default_key]
@@ -182,6 +194,74 @@ def write_bronze_raw(
     else:
         writer.parquet(target_path)
     return enriched.count()
+
+
+def _coalesce_within_batch(df: DataFrame) -> DataFrame:
+    """Collapse multiple events for the same ticket_id in a single micro-batch without losing initial fields."""
+    full_win = (
+        Window.partitionBy("ticket_id")
+        .orderBy(F.col("updated_at").asc_nulls_first(), F.col("created_at").desc_nulls_last())
+        .rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
+    )
+    latest_win = Window.partitionBy("ticket_id").orderBy(
+        F.col("updated_at").desc_nulls_last(),
+        F.col("created_at").asc_nulls_first(),
+    )
+
+    carry_cols = [
+        "customer_id",
+        "channel",
+        "product",
+        "subject",
+        "description",
+        "intent",
+        "status",
+        "assigned_agent",
+        "resolution_notes",
+        "predicted_category",
+        "predicted_priority",
+        "resolved_at",
+        "sla_target_hours",
+    ]
+
+    select_exprs = [F.col("ticket_id")]
+    for col_name in carry_cols:
+        select_exprs.append(F.last(F.col(col_name), ignorenulls=True).over(full_win).alias(col_name))
+
+    created_merged = F.first(F.col("created_at"), ignorenulls=True).over(full_win)
+    updated_merged = F.last(F.col("updated_at"), ignorenulls=True).over(full_win)
+
+    merged = (
+        df.withColumn("_rn", F.row_number().over(latest_win))
+        .select(
+            *select_exprs,
+            created_merged.alias("created_at"),
+            updated_merged.alias("updated_at"),
+            F.last(F.col("resolution_hours"), ignorenulls=True).over(full_win).alias("_existing_res_hours"),
+            F.col("_rn"),
+        )
+        .filter(F.col("_rn") == 1)
+        .drop("_rn")
+    )
+
+    resolved_clean = F.when(
+        F.col("status").isin("RESOLVED", "CLOSED"),
+        F.coalesce(F.col("resolved_at"), F.col("updated_at")),
+    ).otherwise(F.lit(None).cast(TimestampType()))
+
+    res_hours = F.when(
+        F.col("status").isin("RESOLVED", "CLOSED")
+        & F.col("created_at").isNotNull()
+        & resolved_clean.isNotNull(),
+        F.round((F.unix_timestamp(resolved_clean) - F.unix_timestamp(F.col("created_at"))) / 3600.0, 2),
+    ).otherwise(F.col("_existing_res_hours"))
+
+    return (
+        merged.withColumn("resolved_at", resolved_clean)
+        .withColumn("resolution_hours", res_hours)
+        .drop("_existing_res_hours")
+        .select([f.name for f in SILVER_SCHEMA.fields])
+    )
 
 
 def _enrich_partial_updates(spark: SparkSession, df: DataFrame, target_path: str) -> DataFrame:
@@ -235,6 +315,7 @@ def upsert_silver_hudi(
     resolved_table_type = table_type or os.getenv("HUDI_TABLE_TYPE", "MERGE_ON_READ")
 
     prepared = normalize_ticket_records(df) if normalize else df
+    prepared = _coalesce_within_batch(prepared)
     prepared = _enrich_partial_updates(spark, prepared, target_path)
 
     hudi_options = {
