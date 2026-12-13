@@ -21,6 +21,8 @@ from lakehouse.spark_hudi_session import get_lakehouse_paths, get_spark_session
 def lire_tickets(spark, chemin_csv):
     """Charge le texte et les deux réponses connues pour chaque ticket."""
     donnees = spark.read.option("header", True).csv(chemin_csv)
+    if "\ufeffdescription" in donnees.columns:
+        donnees = donnees.withColumnRenamed("\ufeffdescription", "description")
     colonnes = ["description", "category", "priority"]
 
     for colonne in colonnes:
@@ -35,7 +37,15 @@ def lire_tickets(spark, chemin_csv):
 
     tickets = tickets.dropna()
     tickets = tickets.filter("description <> '' AND category <> ''")
-    tickets = tickets.filter("priority IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')")
+    tickets = tickets.replace(
+        {
+            "BASSE": "LOW",
+            "MOYENNE": "MEDIUM",
+            "HAUTE": "HIGH",
+            "CRITIQUE": "CRITICAL",
+        },
+        subset=["priority"],
+    ).filter("priority IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')")
     return tickets.dropDuplicates()
 
 
