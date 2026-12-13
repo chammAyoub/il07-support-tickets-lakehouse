@@ -1,4 +1,4 @@
-﻿# Secrets et configuration locale
+# Secrets et configuration locale
 .env
 .env.*
 !.env.example
@@ -10,7 +10,7 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# ├ëditeurs et syst├¿me
+# Éditeurs et système
 .vscode/
 .idea/
 .DS_Store
@@ -18,12 +18,12 @@ venv/
 # Logs
 *.log
 
-# Donn├®es locales et r├®sultats g├®n├®r├®s
+# Données locales et résultats générés
 data/raw/
 data/processed/
 checkpoints/
 models/
 airflow/logs/
 
-# Dataset Bitext g├®n├®r├® localement
+# Dataset Bitext généré localement
 data/tickets.jsonl

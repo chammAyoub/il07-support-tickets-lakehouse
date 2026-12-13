@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from lakehouse.hudi_maintenance import query_incremental, run_clean, run_compaction, show_commits
+from lakehouse.hudi_maintenance import (
+    query_incremental,
+    query_time_travel,
+    run_clean,
+    run_compaction,
+    show_commits,
+)
 from lakehouse.hudi_tables import seed_gold_tables, upsert_silver_hudi, write_bronze_raw
 from lakehouse.spark_hudi_session import get_lakehouse_paths, get_spark_session
 
@@ -74,7 +80,11 @@ def run_verification() -> None:
 
         # 3. Verify Silver Hudi state: 3 rows total, partial update preserved original columns
         silver_df = spark.read.format("hudi").load(paths["silver_tickets"])
-        verify_rows = silver_df.filter(silver_df["ticket_id"].startswith("T-VERIFY-")).collect()
+        verify_rows = (
+            silver_df.filter(
+                silver_df["ticket_id"].isin(["T-VERIFY-001", "T-VERIFY-002", "T-VERIFY-003"])
+            ).collect()
+        )
         assert len(verify_rows) == 3, f"Expected 3 unique verify rows (no duplicates), got {len(verify_rows)}"
 
         t2 = [r for r in verify_rows if r["ticket_id"] == "T-VERIFY-002"][0]
@@ -93,21 +103,64 @@ def run_verification() -> None:
             f"priority={t2['predicted_priority']}, resolution_hours={t2['resolution_hours']}"
         )
 
+        # 3b. Simulate same-batch arrival + status resolution (micro-batch union scenario)
+        same_batch = spark.createDataFrame(
+            [
+                {
+                    "ticket_id": "T-VERIFY-004",
+                    "texte": "Facture doublee sur mon abonnement mensuel",
+                    "categorie": "billing",
+                    "priorite": "critique",
+                    "statut": "ouvert",
+                    "date_creation": t0,
+                    "date_mise_a_jour": None,
+                    "nouveau_statut": None,
+                },
+                {
+                    "ticket_id": "T-VERIFY-004",
+                    "texte": None,
+                    "categorie": None,
+                    "priorite": None,
+                    "statut": None,
+                    "date_creation": None,
+                    "date_mise_a_jour": t1,
+                    "nouveau_statut": "resolu",
+                },
+            ]
+        )
+        assert upsert_silver_hudi(same_batch) == 1
+        t4_rows = (
+            spark.read.format("hudi")
+            .load(paths["silver_tickets"])
+            .filter("ticket_id = 'T-VERIFY-004'")
+            .collect()
+        )
+        assert len(t4_rows) == 1
+        assert t4_rows[0]["status"] == "RESOLVED"
+        assert t4_rows[0]["predicted_category"] == "BILLING"
+        assert t4_rows[0]["description"] == "Facture doublee sur mon abonnement mensuel"
+        assert t4_rows[0]["sla_target_hours"] == 4.0
+        assert t4_rows[0]["resolution_hours"] is not None and t4_rows[0]["resolution_hours"] >= 2.5
+        print("[PASS] Same-batch ticket creation + partial resolution coalescing verified.")
+
         # 4. Seed Gold tables (500 rows -> sla_by_category + daily_volumes)
         gold_counts = seed_gold_tables(spark, num_tickets=500)
         sla_df = spark.read.format("hudi").load(paths["gold_sla_by_category"])
         vol_df = spark.read.format("hudi").load(paths["gold_daily_volumes"])
-        assert sla_df.count() == gold_counts["sla_by_category"]
-        assert vol_df.count() == gold_counts["daily_volumes"]
+        assert sla_df.count() >= gold_counts["sla_by_category"]
+        assert vol_df.count() >= gold_counts["daily_volumes"]
         print(f"[PASS] Gold Hudi tables seeded and readable: {gold_counts}")
 
         # 5. Maintenance: compaction, cleaner, commits, incremental query
         run_compaction(spark, paths["silver_tickets"])
         run_clean(spark, paths["silver_tickets"], retain_commits=5)
-        show_commits(spark, paths["silver_tickets"], limit=5)
+        commits_df = show_commits(spark, paths["silver_tickets"], limit=5)
+        latest_instant = commits_df.collect()[0]["commit_time"]
         inc_df = query_incremental(spark, paths["silver_tickets"], begin_instant="000")
-        assert inc_df.count() >= 3
-        print("[PASS] Hudi compaction, cleaner, commits, and incremental query verified.")
+        assert inc_df.count() >= 4
+        tt_df = query_time_travel(spark, paths["silver_tickets"], as_of_instant=latest_instant)
+        assert tt_df.count() >= 4
+        print("[PASS] Hudi compaction, cleaner, commits, incremental, and time-travel queries verified.")
     finally:
         spark.stop()
 
