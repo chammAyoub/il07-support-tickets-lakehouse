@@ -1,55 +1,85 @@
+import json
+import os
+import time
+from datetime import datetime, timezone, timedelta
 
 from kafka import KafkaProducer
-import json
-import time
-from datetime import datetime, timezone
 
-# Connexion à Kafka
+INPUT_FILE = "data/tickets.jsonl"
+IDS_FILE = "data/kafka_test_ids.json"
+
+TOPIC = "tickets"
+
+print("Lecture des tickets...")
+
+tickets = []
+
+with open(INPUT_FILE, "r", encoding="utf-8") as f:
+    for line in f:
+        if line.strip():
+            tickets.append(json.loads(line))
+
+if len(tickets) < 3:
+    raise ValueError("Il faut au moins 3 tickets dans tickets.jsonl")
+
+# Sélection de trois tickets avec leurs vrais identifiants
+tickets = tickets[:3]
+
+now = datetime.now(timezone.utc)
+
+# Simulation du SLA pour le test :
+# HIGH = 8 heures dans notre scénario de test.
+# Ticket 1 : résolu après 1 heure.
+# Ticket 2 : résolu après 10 heures.
+# Ticket 3 : reste ouvert.
+
+tickets[0]["priorite"] = "haute"
+tickets[0]["date_creation"] = (
+    now - timedelta(hours=1)
+).isoformat()
+
+tickets[1]["priorite"] = "haute"
+tickets[1]["date_creation"] = (
+    now - timedelta(hours=10)
+).isoformat()
+
+tickets[2]["priorite"] = "moyenne"
+tickets[2]["date_creation"] = now.isoformat()
+
 producer = KafkaProducer(
     bootstrap_servers="localhost:9092",
-    value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+    value_serializer=lambda v: json.dumps(
+        v, ensure_ascii=False
+    ).encode("utf-8"),
     key_serializer=lambda k: k.encode("utf-8")
 )
 
-# Tickets de test
-tickets = [
-    {
-        "ticket_id": "T001",
-        "texte": "Je ne peux pas me connecter à mon compte",
-        "categorie": "account",
-        "priorite": "haute",
-        "statut": "ouvert"
-    },
-    {
-        "ticket_id": "T002",
-        "texte": "Je souhaite demander un remboursement",
-        "categorie": "refund",
-        "priorite": "moyenne",
-        "statut": "ouvert"
-    },
-    {
-        "ticket_id": "T003",
-        "texte": "Mon paiement a été refusé",
-        "categorie": "payment",
-        "priorite": "haute",
-        "statut": "ouvert"
-    }
-]
+published_ids = []
 
-# Envoi des tickets dans Kafka
-for ticket in tickets:
-    ticket["date_creation"] = datetime.now(timezone.utc).isoformat()
+try:
+    for ticket in tickets:
+        ticket["statut"] = "ouvert"
 
-    producer.send(
-        "tickets",
-        key=ticket["ticket_id"],
-        value=ticket
-    ).get(timeout=10)
+        producer.send(
+            TOPIC,
+            key=ticket["ticket_id"],
+            value=ticket
+        ).get(timeout=10)
 
-    print(f"Ticket envoyé : {ticket['ticket_id']}")
-    time.sleep(2)
+        published_ids.append(ticket["ticket_id"])
 
-producer.flush()
-producer.close()
+        print(f"Ticket envoyé : {ticket['ticket_id']}")
+        time.sleep(1)
 
-print("Tous les tickets ont été envoyés avec succès !")
+    producer.flush()
+
+finally:
+    producer.close()
+
+# Sauvegarde des IDs réellement publiés
+with open(IDS_FILE, "w", encoding="utf-8") as f:
+    json.dump(published_ids, f, ensure_ascii=False, indent=4)
+
+print("\nTickets publiés avec succès !")
+print("IDs publiés :", published_ids)
+print("Fichier des IDs :", IDS_FILE)
