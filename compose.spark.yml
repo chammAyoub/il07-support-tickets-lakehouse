@@ -1,0 +1,38 @@
+services:
+  airflow:
+    image: il07-airflow-spark:2.9.3
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile.spark
+    entrypoint:
+      - /bin/bash
+      - -c
+      - exec /bin/bash <(sed 's/\r$//' /opt/airflow/init_airflow.sh)
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KPI_DB_HOST: kpi-db
+      KPI_DB_PORT: "5432"
+      SPARK_LOCAL_IP: 127.0.0.1
+      PYSPARK_SUBMIT_ARGS: >-
+        --master local[2] --conf spark.ui.enabled=false
+        --conf spark.sql.shuffle.partitions=4
+        --conf spark.jars.ivy=/opt/airflow/.ivy2 pyspark-shell
+    volumes:
+      - ./spark_jobs:/opt/il07/spark_jobs:ro
+      - ./lakehouse:/opt/il07/lakehouse:ro
+      - ./data:/opt/il07/data:ro
+      - il07-airflow-logs:/opt/airflow/logs
+      - il07-spark-checkpoints:/opt/airflow/checkpoints
+      - il07-spark-ivy:/opt/airflow/.ivy2
+
+  superset:
+    command:
+      - /bin/bash
+      - -c
+      - exec /bin/bash <(sed 's/\r$//' /app/init_superset.sh)
+
+volumes:
+  il07-airflow-logs:
+  il07-spark-checkpoints:
+  il07-spark-ivy:

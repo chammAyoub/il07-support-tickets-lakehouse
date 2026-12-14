@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from airflow import DAG
+from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
@@ -9,15 +10,15 @@ def quality_check():
     hook = PostgresHook(postgres_conn_id="kpi_db")
 
     nulls = hook.get_first(
-        "SELECT count(*) FROM gold_tickets "
+        "SELECT count(*) FROM gold_tickets_live "
         "WHERE category IS NULL OR status IS NULL OR priority_pred IS NULL"
     )[0]
     bad_status = hook.get_first(
-        "SELECT count(*) FROM gold_tickets "
+        "SELECT count(*) FROM gold_tickets_live "
         "WHERE status NOT IN ('OPEN','IN_PROGRESS','RESOLVED','CLOSED')"
     )[0]
     negative = hook.get_first(
-        "SELECT count(*) FROM gold_tickets WHERE resolution_hours < 0"
+        "SELECT count(*) FROM gold_tickets_live WHERE resolution_hours < 0"
     )[0]
 
     print(f"Valeurs vides: {nulls} | Statuts invalides: {bad_status} | Délais négatifs: {negative}")
@@ -44,9 +45,9 @@ def sla_report():
         SELECT CURRENT_DATE,
                count(*),
                round(avg(resolution_hours), 1),
-               round(100.0 * count(*) FILTER (WHERE resolution_hours <= sla_target_hours) / count(*), 1),
+               round(100.0 * count(*) FILTER (WHERE resolution_hours <= sla_target_hours) / NULLIF(count(*), 0), 1),
                count(*) FILTER (WHERE resolution_hours > sla_target_hours)
-        FROM gold_tickets
+        FROM gold_tickets_live
         WHERE resolution_hours IS NOT NULL
         ON CONFLICT (report_date) DO UPDATE SET
             resolved_count = EXCLUDED.resolved_count,
@@ -66,7 +67,11 @@ with DAG(
                   "retry_delay": timedelta(minutes=5)},
 ) as dag:
 
+    spark_gold = BashOperator(
+        task_id="spark_gold",
+        bash_command="cd /opt/il07 && python -m spark_jobs.gold_sla_aggregations --publish-postgres",
+    )
     t_quality = PythonOperator(task_id="quality_check", python_callable=quality_check)
     t_report = PythonOperator(task_id="sla_report", python_callable=sla_report)
 
-    t_quality >> t_report
+    spark_gold >> t_quality >> t_report
